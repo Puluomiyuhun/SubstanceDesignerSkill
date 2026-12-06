@@ -1,0 +1,8 @@
+{
+  "metadata_format_version": "1",
+  "name": "claude_bridge",
+  "version": "2.0.0",
+  "author": "SubstanceDesignerSkill local extension",
+  "min_designer_version": "14.0",
+  "platform": "any"
+}

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Substance Designer"
+  short_description: "查询本机真实节点库，创建与连接材质节点、设置参数并导出贴图"
+  default_prompt: "使用 $substance-designer 检查当前 Designer 图，并查询合适的节点来完成材质。"
+policy:
+  allow_implicit_invocation: true

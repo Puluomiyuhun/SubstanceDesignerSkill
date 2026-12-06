@@ -1,121 +1,13 @@
-# Substance Designer
+# Substance Designer Skill — 增强版
 
-协助用户完成 Adobe Substance 3D Designer 相关工作流，通过本地 HTTP Server 插件远程操控 SD。
+基于 [Puluomiyuhun/SubstanceDesignerSkill](https://github.com/Puluomiyuhun/SubstanceDesignerSkill) 扩展，安装基线为 `b35921486a3ce355dcef2cf995b0907752cca87e`。增加 Designer 14 / PySide6 桥接、本机节点检索、通用属性编辑、连接、保存及贴图导出。完整工作流见 [SKILL.md](SKILL.md)。
 
-## When to trigger
+在 Windows 的 Designer 14.0.2、内置 Python 3.11、PySide6 环境中，已实测 29 个原子节点和 501 个库合成图节点的创建、属性查询与删除。颜色、渐变数组、Blend 枚举、失败写入保护、连线和断线、节点移动、输出 usage、PNG 导出及 `.sbs` 保存也已通过验证，详见 [验证记录](references/validation.md)。
 
-- 用户提到 Substance Designer、.sbs/.sbsar 文件、程序化贴图
-- 用户询问 PBR 材质创建、节点图、贴图烘焙
-- 用户要求在 SD 中添加节点、导出贴图等操作
-- 代码中导入了 `sd` 模块或引用 `SDApplication`、`SDPackage`、`SDGraph`
+节点目录来自本机 499 个 `.sbs` 文件，收录 501 个合成图、169 个函数图及 4,615 个参数条目，支持中英文搜索。合成图的接口测试不等于逐个渲染测试；函数图目前只提供资源索引。选型说明见 [节点指南](references/node-catalog-guide.md)，完整列表见 [节点速查](references/node-reference.md)。
 
-## Do NOT trigger
+安装 skill 后，将 `sd_plugin/claude_bridge` 复制到 Designer 用户插件目录，或用 `scripts/install_bridge.py --backup-dir <备份目录>` 安装。在 **Tools > Plugin Manager** 加载插件，再用 `scripts/sd_bridge.py` 执行 `health`、`ping`、`commands`。插件版本为 `2.0.0`；安装、认证及排查步骤见 [Bridge API](references/bridge-api.md)。
 
-- 与 Substance 无关的通用图像编辑（Photoshop、GIMP）
-- Substance Painter 相关问题（不同工具、不同 API）
-- 与 Substance 集成无关的通用 3D 建模任务
+需要让另一个 AI 接手时，将完整 skill 目录及其路径交给它，并使用 [AI 交接说明](references/ai-handoff.md) 中的提示词。接手 AI 应先读取 `SKILL.md`、查询实时连接和目标图，再按用户需求编辑；无需继承之前的聊天记录。
 
-## 远程控制架构
-
-本 Skill 通过安装在 SD 中的 `claude_bridge` 插件实现远程操控：
-
-```
-用户对话 → Claude 生成命令 → curl POST http://127.0.0.1:58900/execute → SD 插件执行
-```
-
-### 插件安装
-
-将 `sd_plugin/claude_bridge/` 文件夹复制到：
-```
-%USERPROFILE%\Documents\Adobe\Adobe Substance 3D Designer\python\sduserplugins\
-```
-重启 SD 后插件自动加载，HTTP Server 自动启动在端口 58900。
-
-### API 端点
-
-| 端点 | 方法 | 说明 |
-|------|------|------|
-| `/health` | GET | 健康检查 |
-| `/commands` | GET | 列出所有可用命令 |
-| `/execute` | POST | 执行命令 |
-
-### 请求格式
-
-```json
-POST /execute
-{
-  "command": "命令名",
-  "params": { ... }
-}
-```
-
-## 可用命令
-
-### 1. ping — 健康检查
-
-```bash
-curl -X POST http://127.0.0.1:58900/execute -H "Content-Type: application/json" -d "{\"command\":\"ping\",\"params\":{}}"
-```
-
-### 2. add_blend_node — 添加 Blend 节点
-
-在当前 Graph 中创建一个 Blend 节点。
-
-参数：
-- `blending_mode` (str): 混合模式，默认 "copy"
-  - 可选: copy, add, subtract, multiply, max, min, switch, divide, overlay, screen, add_sub, burn, dodge, soft_light, hard_light, difference, exclusion
-- `opacity` (float): 不透明度 0.0-1.0，默认 1.0
-
-```bash
-curl -X POST http://127.0.0.1:58900/execute -H "Content-Type: application/json" -d "{\"command\":\"add_blend_node\",\"params\":{\"blending_mode\":\"multiply\",\"opacity\":0.8}}"
-```
-
-### 3. export_textures — 导出贴图
-
-导出当前 Graph 所有输出通道为图片文件。
-
-参数：
-- `output_dir` (str): 导出目录，默认桌面 SD_Export
-- `format` (str): png/exr/tga/bmp，默认 "png"
-- `resolution` (int|null): 分辨率 log2 值 (9=512, 10=1024, 11=2048, 12=4096)
-
-```bash
-curl -X POST http://127.0.0.1:58900/execute -H "Content-Type: application/json" -d "{\"command\":\"export_textures\",\"params\":{\"output_dir\":\"D:/SD_Export\",\"format\":\"png\"}}"
-```
-
-## 执行规范
-
-当用户请求操作 SD 时，Claude 应按以下流程执行：
-
-1. 先通过 `curl GET http://127.0.0.1:58900/health` 检查 SD 插件是否在线
-2. 如果在线，通过 `curl POST /execute` 发送对应命令
-3. 解析返回的 JSON 结果，向用户报告执行结果
-4. 如果连接失败，提醒用户检查：SD 是否打开、插件是否安装、是否有 Graph 打开
-
-## 核心知识
-
-### 常用 PBR 输出通道
-
-| 通道              | 格式          | 用途             |
-|-------------------|--------------|------------------|
-| Base Color        | sRGB / RGB   | 反照率/漫反射颜色 |
-| Normal            | Linear / RGB | 法线贴图         |
-| Roughness         | Linear / Gray| 微表面粗糙度     |
-| Metallic          | Linear / Gray| 金属度           |
-| Height            | Linear / Gray| 置换/视差        |
-| Ambient Occlusion | Linear / Gray| 环境光遮蔽       |
-| Emissive          | sRGB / RGB   | 自发光           |
-
-### 最佳实践
-
-1. **分辨率**: 使用 2 的幂次（256-4096），用 `$outputsize` 做动态分辨率
-2. **色彩空间**: Normal/Roughness/Metallic 保持 Linear；Base Color 用 sRGB
-3. **性能**: 尽量减少 Pixel Processor，优先使用原子节点
-4. **平铺**: 发布前用 2x2 预览验证无缝平铺
-
-## 响应指南
-
-- 执行 SD 操作前，始终先检查插件连接状态
-- 操作成功后，简洁报告结果（节点 ID、导出文件列表等）
-- 操作失败时，给出明确的排查建议
-- 描述节点图时，按链路逐步说明（源 → 处理 → 输出）
+本包只包含节点接口元数据，不附带 Adobe 节点实现。运行时使用本机已安装的 Designer 资源；其他版本或安装路径需重新确认。用 `scripts/build_node_catalog.py <安装目录/resources/packages>` 重建索引，用 `scripts/search_nodes.py <关键词> --details` 查看端口与参数概要。

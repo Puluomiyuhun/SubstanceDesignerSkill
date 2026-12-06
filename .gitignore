@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local bridge authentication and machine-specific environment files.
+session.json
+session.json.*
+session.tmp
+.env
+.env.*
+
+# Local runtime artifacts; never package user materials or exported textures.
+*.log
+.DS_Store
+Thumbs.db

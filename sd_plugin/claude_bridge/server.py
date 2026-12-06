@@ -1,115 +1,121 @@
-"""
-HTTP Server 模块 - 在 QThread 中运行，通过 Signal/Slot 调度到主线程。
-"""
-
+"""Loopback HTTP bridge; all SDK calls run on Qt's main thread."""
 import json
+import os
+import secrets
 import traceback
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from sd.api.apiexception import APIException
 try:
-    from PySide6 import QtCore
+    from PySide6 import QtCore, QtNetwork
 except ImportError:
-    from PySide2 import QtCore
-
+    from PySide2 import QtCore, QtNetwork
 from .commands import CommandRegistry
 
+VERSION = '2.0.0'
+MAX_BODY = 2 * 1024 * 1024
 
-class MainThreadHandler(QtCore.QObject):
-    """
-    主线程命令处理器。
-    通过 BlockingQueuedConnection 接收来自 HTTP 线程的请求，
-    在主线程中安全调用 sd.api。
-    """
-    _execute_signal = QtCore.Signal(dict, dict)
-
-    def __init__(self, parent=None):
+class Bridge(QtCore.QObject):
+    def __init__(self, host='127.0.0.1', port=58900, parent=None):
         super().__init__(parent)
-        self._registry = CommandRegistry()
-        # 连接信号到自身槽函数，BlockingQueuedConnection 保证在主线程执行并阻塞调用方直到完成
-        self._execute_signal.connect(self._handle_command, QtCore.Qt.BlockingQueuedConnection)
+        if host != '127.0.0.1':
+            raise ValueError('Bridge only supports loopback')
+        self.registry = CommandRegistry()
+        self.token = secrets.token_urlsafe(32)
+        self.buffers = {}
+        self.timers = {}
+        self.server = QtNetwork.QTcpServer(self)
+        if not self.server.listen(QtNetwork.QHostAddress.LocalHost, port):
+            raise RuntimeError(self.server.errorString())
+        self.server.newConnection.connect(self._accept)
+        self.session_path = Path(__file__).with_name('session.json')
+        tmp = self.session_path.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'host': host, 'port': self.server.serverPort(),
+            'token': self.token, 'pid': os.getpid(), 'version': VERSION}), encoding='utf-8')
+        os.replace(str(tmp), str(self.session_path))
 
-    def dispatch(self, request_data):
-        """
-        从 HTTP 线程调用。发射信号并阻塞等待主线程执行完毕。
-        返回结果字典。
-        """
-        result = {}
-        self._execute_signal.emit(request_data, result)
-        return result
+    def _accept(self):
+        while self.server.hasPendingConnections():
+            client = self.server.nextPendingConnection()
+            self.buffers[client] = bytearray()
+            client.readyRead.connect(lambda c=client: self._read(c))
+            client.disconnected.connect(lambda c=client: self._forget(c))
+            timer = QtCore.QTimer(client)
+            self.timers[client] = timer
+            timer.setSingleShot(True)
+            timer.timeout.connect(client.abort)
+            timer.start(15000)
 
-    def _handle_command(self, request_data, result):
-        """在主线程中执行，可安全调用 sd.api。"""
-        command = request_data.get("command", "")
-        params = request_data.get("params", {})
+    def _forget(self, client):
+        self.buffers.pop(client, None)
+        self.timers.pop(client, None)
+        client.deleteLater()
 
-        try:
-            cmd_result = self._registry.execute(command, params)
-            result["ok"] = True
-            result["data"] = cmd_result
-        except Exception as e:
-            result["ok"] = False
-            result["error"] = str(e)
-            result["traceback"] = traceback.format_exc()
+    def _send(self, client, status, payload):
+        body = json.dumps(payload, ensure_ascii=False, default=str).encode('utf-8')
+        header = ('HTTP/1.1 {0} {1}\r\nContent-Type: application/json; charset=utf-8\r\n'
+                  'Content-Length: {2}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n').format(
+                  status, 'OK' if status == 200 else 'Error', len(body)).encode('ascii')
+        client.write(header + body)
+        client.disconnectFromHost()
+        self.buffers.pop(client, None)
 
-
-class _RequestHandler(BaseHTTPRequestHandler):
-    """HTTP 请求处理器。"""
-
-    def do_POST(self):
-        if self.path != "/execute":
-            self._send_json(404, {"ok": False, "error": "未知路径: {}".format(self.path)})
+    def _read(self, client):
+        if client not in self.buffers:
             return
-
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length)) if length > 0 else {}
-        except (json.JSONDecodeError, ValueError) as e:
-            self._send_json(400, {"ok": False, "error": "JSON 解析失败: {}".format(str(e))})
+        buf = self.buffers[client]
+        buf.extend(bytes(client.readAll()))
+        if len(buf) > MAX_BODY + 16384:
+            return self._send(client, 413, {'ok': False, 'error': 'Request too large'})
+        if b'\r\n\r\n' not in buf:
+            if len(buf) > 16384:
+                self._send(client, 431, {'ok': False, 'error': 'Headers too large'})
             return
+        raw_header, body = bytes(buf).split(b'\r\n\r\n', 1)
+        try:
+            lines = raw_header.decode('iso-8859-1').split('\r\n')
+            method, path, protocol = lines[0].split(' ', 2)
+            headers = dict((k.strip().lower(), v.strip()) for k, v in (line.split(':', 1) for line in lines[1:]))
+            length = int(headers.get('content-length', '0'))
+            if length < 0 or length > MAX_BODY or 'transfer-encoding' in headers:
+                raise ValueError('Invalid request length')
+        except Exception as exc:
+            return self._send(client, 400, {'ok': False, 'error': str(exc)})
+        if len(body) < length:
+            return
+        self.buffers.pop(client, None)
+        timer = self.timers.pop(client, None)
+        if timer is not None:
+            timer.stop()
+        if 'origin' in headers:
+            return self._send(client, 403, {'ok': False, 'error': 'Browser origins are not accepted'})
+        if method == 'GET' and path == '/health':
+            return self._send(client, 200, {'ok': True, 'status': 'running', 'version': VERSION,
+                'pid': os.getpid(), 'authentication': 'Bearer token from plugin session.json'})
+        if not secrets.compare_digest(headers.get('authorization', '').encode('utf-8'), ('Bearer ' + self.token).encode('ascii')):
+            return self._send(client, 401, {'ok': False, 'error': 'Missing or invalid local bridge token'})
+        if method == 'GET' and path == '/commands':
+            return self._send(client, 200, {'ok': True, 'commands': self.registry.list_commands()})
+        if method != 'POST' or path != '/execute':
+            return self._send(client, 404, {'ok': False, 'error': 'Unknown endpoint'})
+        try:
+            request = json.loads(body[:length].decode('utf-8'))
+            if not isinstance(request, dict) or not isinstance(request.get('params', {}), dict):
+                raise ValueError('Expected command and params object')
+            data = self.registry.execute(request.get('command', ''), request.get('params', {}))
+            response = {'ok': True, 'data': data}
+        except (Exception, APIException) as exc:
+            response = {'ok': False, 'error': str(exc), 'traceback': traceback.format_exc()}
+        self._send(client, 200, response)
 
-        # 调度到主线程执行
-        result = self.server.main_handler.dispatch(body)
-        self._send_json(200, result)
-
-    def do_GET(self):
-        if self.path == "/health":
-            self._send_json(200, {"ok": True, "status": "running"})
-        elif self.path == "/commands":
-            registry = self.server.main_handler._registry
-            commands = registry.list_commands()
-            self._send_json(200, {"ok": True, "commands": commands})
-        else:
-            self._send_json(404, {"ok": False, "error": "未知路径: {}".format(self.path)})
-
-    def _send_json(self, code, data):
-        response = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(response)))
-        self.end_headers()
-        self.wfile.write(response)
-
-    def log_message(self, format, *args):
-        """重写日志，输出到 SD 控制台。"""
-        print("[Claude Bridge] {}".format(format % args))
-
-
-class ServerThread(QtCore.QThread):
-    """在后台线程中运行 HTTP Server。"""
-
-    def __init__(self, host, port, main_handler, parent=None):
-        super().__init__(parent)
-        self._host = host
-        self._port = port
-        self._main_handler = main_handler
-        self._server = None
-
-    def run(self):
-        self._server = HTTPServer((self._host, self._port), _RequestHandler)
-        self._server.main_handler = self._main_handler
-        print("[Claude Bridge] HTTP Server 已启动: http://{}:{}".format(self._host, self._port))
-        self._server.serve_forever()
-
-    def stop(self):
-        if self._server:
-            self._server.shutdown()
-            print("[Claude Bridge] HTTP Server 已关闭")
+    def close(self):
+        self.server.close()
+        for client in list(self.timers):
+            client.abort()
+        self.buffers.clear()
+        self.timers.clear()
+        try:
+            session = json.loads(self.session_path.read_text(encoding='utf-8'))
+            if session.get('token') == self.token:
+                self.session_path.unlink()
+        except (OSError, ValueError):
+            pass
